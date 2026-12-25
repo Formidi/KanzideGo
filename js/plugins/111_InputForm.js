@@ -31,6 +31,8 @@
  * - iPad Safariでactive扱いのままキーボードが出ないケース向けに、実タップ時の再focusを強化
  * - モバイル環境の未入力・非アクティブ時に「ここをタップして解答」を表示
  * - PCブラウザでゲーム画面クリック後にblurしても、入力欄クリックで再focusできるよう修正
+ * - Android縦画面でキーボード表示/非表示を繰り返した際のページスクロール残りを抑制
+ * - AndroidでactiveElementが残ったままキーボードが閉じた場合の再タップfocusを強化
  *
  * 追加指定：
  * w=960;h=50;      入力欄の幅・高さ
@@ -39,6 +41,8 @@
  * btn_w=160;btn_h=48; submit判定エリアの幅・高さ
  *
  * スマホ入力UI表示中の上部補助表示：
+ * スマホ・タブレットのブラウザ版とアプリ版で表示します。
+ * PCブラウザ版（タッチ対応PCを含む）とDL版では表示しません。
  * 設定値は、このファイル冒頭付近の MOBILE_OVERLAY_* const を直接編集してください。
  * ピクチャは20番を複製表示し、入力文字は入力フォームと連動します。
  *
@@ -71,6 +75,15 @@
     // キーボードやキャレットが強制的に戻ることを防ぐ。
     // 入力欄をユーザーがタップした場合のfocusは維持する。
     const MOBILE_DISABLE_AUTO_REFOCUS = true;
+
+    // Androidでソフトウェアキーボード表示/非表示を繰り返した際、
+    // ブラウザ側の自動スクロールが残ってゲーム画面が少しずつ上へずれることがあるため、
+    // フォーム表示中だけページスクロールを抑止し、focus/resize/scroll後に原点へ戻す。
+    const MOBILE_ANDROID_STABILIZE_VIEWPORT = true;
+
+    // AndroidではactiveElementがinputのままでもキーボードだけ閉じることがある。
+    // その状態で再タップした場合に、一度blurしてからfocusし直してキーボード表示を促す。
+    const MOBILE_ANDROID_FORCE_REFOCUS_ON_TAP = true;
 
     // モバイル環境で、入力欄が未入力かつ非アクティブのときにフォーム部分へ出す案内。
     const MOBILE_INACTIVE_PROMPT_TEXT = 'ここをタップして解答';
@@ -321,7 +334,15 @@
         // 実タップイベント中だけ forceRefocus=true で一度blurしてからfocusし直す。
         if (document.activeElement === input) {
             if (!forceRefocus) return;
+            // touchstart/touchend/click が同一タップで連続発火する環境では、
+            // 毎回 blur/focus すると逆にキーボード表示が不安定になるため短時間は抑制する。
+            var now = Date.now ? Date.now() : new Date().getTime();
+            var lastForced = Number(input._111LastForcedFocusAt || 0);
+            if (now - lastForced < 80) return;
+            input._111LastForcedFocusAt = now;
             try { input.blur(); } catch (e0) {}
+        } else if (forceRefocus) {
+            input._111LastForcedFocusAt = Date.now ? Date.now() : new Date().getTime();
         }
 
         try { input.readOnly = false; } catch (e1) {}
@@ -640,8 +661,58 @@
         return true;
     }
 
+    function isAndroidInputEnvironment() {
+        return /android/i.test(navigatorUserAgentText());
+    }
+
     function shouldForceNativeKeyboardRefocus() {
-        return !!(isAppleTouchInputEnvironment() && isSafariBrowserEnvironment());
+        if (isAppleTouchInputEnvironment() && isSafariBrowserEnvironment()) return true;
+        return !!(MOBILE_ANDROID_FORCE_REFOCUS_ON_TAP && isAndroidInputEnvironment());
+    }
+
+    function shouldStabilizeAndroidViewport() {
+        return !!(MOBILE_ANDROID_STABILIZE_VIEWPORT && isAndroidInputEnvironment());
+    }
+
+    function restoreStyleValue(el, prop, value) {
+        if (!el || !el.style) return;
+        try { el.style[prop] = value || ''; } catch (e) {}
+    }
+
+    function restoreAndroidViewportStyles(snapshot) {
+        if (!snapshot || typeof document === 'undefined') return;
+        var docEl = document.documentElement;
+        var body = document.body;
+        restoreStyleValue(docEl, 'overflow', snapshot.docOverflow);
+        restoreStyleValue(docEl, 'overscrollBehavior', snapshot.docOverscrollBehavior);
+        restoreStyleValue(docEl, 'height', snapshot.docHeight);
+        restoreStyleValue(body, 'overflow', snapshot.bodyOverflow);
+        restoreStyleValue(body, 'overscrollBehavior', snapshot.bodyOverscrollBehavior);
+        restoreStyleValue(body, 'height', snapshot.bodyHeight);
+        restoreStyleValue(body, 'width', snapshot.bodyWidth);
+        restoreStyleValue(body, 'touchAction', snapshot.bodyTouchAction);
+        restoreStyleValue(body, 'scrollBehavior', snapshot.bodyScrollBehavior);
+    }
+
+    function forceViewportOrigin() {
+        try { window.scrollTo(0, 0); } catch (e0) {}
+        try {
+            var se = document.scrollingElement || document.documentElement || document.body;
+            if (se) {
+                se.scrollLeft = 0;
+                se.scrollTop = 0;
+            }
+        } catch (e1) {}
+        try {
+            if (document.documentElement) {
+                document.documentElement.scrollLeft = 0;
+                document.documentElement.scrollTop = 0;
+            }
+            if (document.body) {
+                document.body.scrollLeft = 0;
+                document.body.scrollTop = 0;
+            }
+        } catch (e2) {}
     }
 
     function isTabletInputEnvironmentByNavigator() {
@@ -668,6 +739,21 @@
         if (/iphone|ipod|ipad|android|windows phone|mobile|tablet|playbook|silk|kindle/i.test(ua)) return true;
         if (isTabletInputEnvironmentByNavigator()) return true;
 
+        return false;
+    }
+
+    // 上部の複製表示だけを判定する。タッチ対応PCでも通常の入力操作は従来どおり。
+    function isMobileOverlayEnvironment() {
+        if (callBooleanProvider(window.Utils, 'isNwjs')) return false;
+        if (isTouchInputEnvironmentByNavigator() || callBooleanProvider(window.Utils, 'isMobileDevice')) return true;
+
+        // PC用UAのWebViewでもOSを確認できる場合は対象。cordova の有無だけでは判定しない。
+        var mobileOS = /^(ios|android)$/i;
+        if (window.cordova && mobileOS.test(window.cordova.platformId)) return true;
+        try {
+            var cap = window.Capacitor;
+            if (cap && typeof cap.getPlatform === 'function' && mobileOS.test(cap.getPlatform())) return true;
+        } catch (e) {}
         return false;
     }
 
@@ -893,7 +979,7 @@
         var mobileInactivePrompt = String(MOBILE_INACTIVE_PROMPT_TEXT || '');
         var mobileInactivePromptOpacity = Math.max(0, Math.min(255, Math.round(Number(MOBILE_INACTIVE_PROMPT_OPACITY == null ? 128 : MOBILE_INACTIVE_PROMPT_OPACITY))));
 
-        var mobileOverlayEnabled = true;
+        var mobileOverlayEnabled = isMobileOverlayEnvironment();
         var mobilePictureId = 20;
         var mobileBgW = Math.max(1, Math.round(Number(MOBILE_OVERLAY_BACKGROUND_WIDTH || graphicsWidth())));
         var mobileBgH = Math.max(1, Math.round(Number(MOBILE_OVERLAY_BACKGROUND_HEIGHT || 1)));
@@ -945,6 +1031,9 @@
             caretBlink: 0,
             lastText: null,
             lastScene: null,
+            androidViewportStyleSnapshot: null,
+            androidViewportLockApplied: false,
+            androidViewportStabilizeUntil: 0,
 
             init: function() {
                 this.createSprites();
@@ -979,7 +1068,8 @@
             },
 
             createMobileOverlaySprites: function() {
-                if (!mobileOverlayEnabled) return;
+                // テストプレイ中は入力途中でも Ctrl 5回でスマホ表示に切り替えられる。
+                if (!mobileOverlayEnabled && !isPlaytestForSmartphoneDebug()) return;
 
                 this.mobileOverlayRoot = new Sprite();
                 this.mobileOverlayRoot.visible = false;
@@ -1019,6 +1109,7 @@
 
                 this.smartphoneNativeInput = isSmartphoneInputEnvironment();
                 this.mobileViewportBaseHeight = this.currentVisualViewportHeight();
+                if (this.smartphoneNativeInput) this.applyAndroidViewportLock();
                 this.input.style.position = 'fixed';
                 this.input.style.opacity = this.smartphoneNativeInput ? '0.01' : '0';
                 this.input.style.pointerEvents = this.smartphoneNativeInput ? 'auto' : 'none';
@@ -1055,6 +1146,8 @@
                 if (!forceRefresh && next === this.smartphoneNativeInput) return;
 
                 this.smartphoneNativeInput = next;
+                if (this.smartphoneNativeInput) this.applyAndroidViewportLock();
+                else this.restoreAndroidViewportLock();
                 if (this.input) {
                     this.input.style.opacity = this.smartphoneNativeInput ? '0.01' : '0';
                     this.input.style.pointerEvents = this.smartphoneNativeInput && !this.hidden ? 'auto' : 'none';
@@ -1097,6 +1190,16 @@
                 var picScale = (isDText ? mobileDTextPictureScale : mobilePictureScale) / 100;
                 var bitmap = this.mobileOverlayPictureSprite.bitmap;
 
+                // 上部の問題は独立したSprite。元のPNGに対し一度だけ補正する。
+                if (!isDText && bitmap && window.KgoWide) {
+                    var name = getPictureName($gameScreen.picture(mobilePictureId));
+                    var adjusted = picScale * KgoWide.bitmapFactor(bitmap, name);
+                    // 上端が原点なので、縮小後も元の問題の中心に合わせる。
+                    var offset = (bitmap.height || 0) * (picScale - adjusted) / 2;
+                    this.mobileOverlayPictureSprite.y = Math.round(mobileBgY + mobilePictureY + offset);
+                    picScale = adjusted;
+                }
+
                 if (isDText && bitmap && bitmap.width > 0) {
                     var maxWidth = Math.max(1, mobileBgW - mobileDTextMaxWidthMargin);
                     var scaledWidth = bitmap.width * picScale;
@@ -1126,6 +1229,71 @@
                 }
                 this.applyMobileOverlayPictureScale(isDTextPictureById(mobilePictureId));
                 this.mobileOverlayPictureSprite.visible = !!bitmap;
+            },
+
+            applyAndroidViewportLock: function() {
+                if (!this.smartphoneNativeInput || !shouldStabilizeAndroidViewport()) return;
+                if (this.androidViewportLockApplied) return;
+                if (typeof document === 'undefined') return;
+
+                var docEl = document.documentElement;
+                var body = document.body;
+                if (!docEl || !body) return;
+
+                this.androidViewportStyleSnapshot = {
+                    docOverflow: docEl.style.overflow || '',
+                    docOverscrollBehavior: docEl.style.overscrollBehavior || '',
+                    docHeight: docEl.style.height || '',
+                    bodyOverflow: body.style.overflow || '',
+                    bodyOverscrollBehavior: body.style.overscrollBehavior || '',
+                    bodyHeight: body.style.height || '',
+                    bodyWidth: body.style.width || '',
+                    bodyTouchAction: body.style.touchAction || '',
+                    bodyScrollBehavior: body.style.scrollBehavior || ''
+                };
+
+                try { docEl.style.overflow = 'hidden'; } catch (e0) {}
+                try { docEl.style.overscrollBehavior = 'none'; } catch (e1) {}
+                try { docEl.style.height = '100%'; } catch (e2) {}
+                try { body.style.overflow = 'hidden'; } catch (e3) {}
+                try { body.style.overscrollBehavior = 'none'; } catch (e4) {}
+                try { body.style.height = '100%'; } catch (e5) {}
+                try { body.style.width = '100%'; } catch (e6) {}
+                try { body.style.touchAction = 'manipulation'; } catch (e7) {}
+                try { body.style.scrollBehavior = 'auto'; } catch (e8) {}
+
+                this.androidViewportLockApplied = true;
+                this.androidViewportStabilizeUntil = Math.max(Number(this.androidViewportStabilizeUntil || 0), (Date.now ? Date.now() : new Date().getTime()) + 600);
+                this.stabilizeAndroidViewport();
+            },
+
+            restoreAndroidViewportLock: function() {
+                if (!this.androidViewportLockApplied) return;
+                restoreAndroidViewportStyles(this.androidViewportStyleSnapshot);
+                this.androidViewportStyleSnapshot = null;
+                this.androidViewportLockApplied = false;
+                this.androidViewportStabilizeUntil = 0;
+                forceViewportOrigin();
+            },
+
+            requestAndroidViewportStabilize: function(durationMs) {
+                if (!this.smartphoneNativeInput || !shouldStabilizeAndroidViewport()) return;
+                this.applyAndroidViewportLock();
+                var now = Date.now ? Date.now() : new Date().getTime();
+                this.androidViewportStabilizeUntil = Math.max(Number(this.androidViewportStabilizeUntil || 0), now + Math.max(0, Number(durationMs || 0)));
+                this.stabilizeAndroidViewport();
+
+                var self = this;
+                [0, 40, 120, 260, 520].forEach(function(delay) {
+                    setTimeout(function() {
+                        if (!self.closed) self.stabilizeAndroidViewport();
+                    }, delay);
+                });
+            },
+
+            stabilizeAndroidViewport: function() {
+                if (!this.smartphoneNativeInput || !shouldStabilizeAndroidViewport()) return;
+                forceViewportOrigin();
             },
 
             currentVisualViewportHeight: function() {
@@ -1165,7 +1333,8 @@
             },
 
             shouldShowMobileOverlay: function() {
-                return !!(mobileOverlayEnabled && this.smartphoneNativeInput && !this.closed && !this.hidden && this.isMobileKeyboardOverlayActive());
+                if (!this.mobileOverlayRoot || this.closed || this.hidden) return false;
+                return (mobileOverlayEnabled || isSmartphoneDebugForced()) && this.isMobileKeyboardOverlayActive();
             },
 
             setMobileOverlayVisible: function(visible) {
@@ -1261,8 +1430,10 @@
                 var activate = function(e) {
                     if (!self.smartphoneNativeInput) return;
                     stop(e);
+                    self.requestAndroidViewportStabilize(700);
                     self.screenAdjust();
                     self.refocus(shouldForceNativeKeyboardRefocus());
+                    self.requestAndroidViewportStabilize(700);
                 };
                 var activateFromRealTouch = function(e) {
                     if (self.closed || self.hidden || !self.input) return;
@@ -1276,8 +1447,10 @@
                     stop(e);
                     if (!self.smartphoneNativeInput && e && e.preventDefault) e.preventDefault();
                     self.updateSmartphoneMode(true);
+                    self.requestAndroidViewportStabilize(700);
                     self.screenAdjust();
                     self.refocus(self.smartphoneNativeInput && shouldForceNativeKeyboardRefocus());
+                    self.requestAndroidViewportStabilize(700);
                     self.consumeTouch();
                 };
                 var globalEnterHandler = function(e) {
@@ -1419,18 +1592,21 @@
                     self.focused = true;
                     self.caretBlink = 0;
                     self.updateMobileViewportBase();
+                    self.requestAndroidViewportStabilize(900);
                     self.updateMobileOverlayVisibility();
                     self.refresh();
                 }));
                 this.events.push(addEvent(this.input, 'blur', function() {
                     self.focused = false;
                     self.setMobileOverlayVisible(false);
+                    self.requestAndroidViewportStabilize(500);
                     self.refresh();
                 }));
-                this.events.push(addEvent(window, 'resize', function(){ self.screenAdjust(); }));
+                this.events.push(addEvent(window, 'resize', function(){ self.requestAndroidViewportStabilize(700); self.screenAdjust(); }));
+                this.events.push(addEvent(window, 'scroll', function(){ self.requestAndroidViewportStabilize(700); self.screenAdjust(); }, true));
                 if (window.visualViewport) {
-                    this.events.push(addEvent(window.visualViewport, 'resize', function(){ self.screenAdjust(); self.updateMobileOverlayVisibility(); }));
-                    this.events.push(addEvent(window.visualViewport, 'scroll', function(){ self.screenAdjust(); self.updateMobileOverlayVisibility(); }));
+                    this.events.push(addEvent(window.visualViewport, 'resize', function(){ self.requestAndroidViewportStabilize(700); self.screenAdjust(); self.updateMobileOverlayVisibility(); }));
+                    this.events.push(addEvent(window.visualViewport, 'scroll', function(){ self.requestAndroidViewportStabilize(700); self.screenAdjust(); self.updateMobileOverlayVisibility(); }));
                 }
             },
 
@@ -1494,6 +1670,8 @@
                 this.screenAdjust();
                 this.caretBlink = (Number(this.caretBlink || 0) + 1) % 60;
                 this.updateMobileOverlayVisibility();
+                var now = Date.now ? Date.now() : new Date().getTime();
+                if (Number(this.androidViewportStabilizeUntil || 0) > now) this.stabilizeAndroidViewport();
                 if (this.focused || this.lastText !== this.value()) this.refresh();
             },
 
@@ -1588,6 +1766,7 @@
 
                 removeRegisteredEvents(this.events);
                 safeBlur(this.input);
+                this.restoreAndroidViewportLock();
                 removeElement(this.input);
                 removeSprite(this.root);
                 removeSprite(this.mobileOverlayRoot);
@@ -1618,6 +1797,7 @@
                     if (raw_x === null) this.root.x = Math.round((graphicsWidth() - width) / 2);
                     if (raw_y === null) this.root.y = 0;
                 }
+                if (this.smartphoneNativeInput) this.applyAndroidViewportLock();
                 syncDomInputPosition(this.input, this.root, width, height, this.smartphoneNativeInput && !this.hidden);
                 this.layoutMobileOverlay();
             },

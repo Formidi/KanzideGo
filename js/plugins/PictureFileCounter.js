@@ -11,6 +11,7 @@
  */
 
 (function() {
+  if (!Utils.isNwjs() || typeof require !== 'function') return;
   const fs = require('fs');
   const path = require('path');
 

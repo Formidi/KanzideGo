@@ -142,7 +142,7 @@
         _Scene_Boot_start.call(this);
         const isSmartphoneApp = isApp() && navigator.userAgent.match(/android|iphone|ios|ipod|ipad/i);
         const fromGitHub = (!isSmartphoneApp && navigator.onLine && !$gameTemp.isPlaytest() && IsLocal != 1) || IsLocal == 2;
-        if (fromGitHub) {
+        if (fromGitHub || typeof require !== "function") {
             const refShaOrBranch = "main";
             console.log(`GitHub取得 (対象 SHA or ブランチ : ${refShaOrBranch})`);
             ImportQuestionFromGitHub(refShaOrBranch);
@@ -153,55 +153,53 @@
     };
 
     function ImportQuestionFromGitHub(refShaOrBranch) {
-        if ($gameTemp.isPlaytest()) {
-            console.log("テストプレイ");
-            directoryPath = './';
-         } else {
-            }
-            if (!(typeof cordova === "undefined")) {
-                directoryPath = '.';
-            } else {
-                //DL版
-                if ( Utils.isNwjs() ) {
-                    directoryPath = './';
-                } else {
-                //ブラウザ版    
-                directoryPath = 'www';
-            }
-            }
- //       const existingData = {};
+        const directoryPath = $gameTemp.isPlaytest() || typeof cordova !== 'undefined' || Utils.isNwjs() ? '.' : 'www';
         const existingExData = {};
-        
-        const promises = [];
         var files = ["img/battlebacks2/Lv01.xcf", "img/battlebacks2/Lv02.xcf", "img/battlebacks2/Lv03.xcf", "img/battlebacks2/Lv04.xcf", "img/battlebacks2/Lv05.xcf", "img/battlebacks2/Lv06.xcf", "img/battlebacks2/Lv07.xcf", "img/battlebacks2/Lv08.xcf", "img/battlebacks2/LvCa004.xcf", "img/battlebacks2/Lv02_Ca013.xcf", "img/battlebacks2/Lv03_Ca013.xcf", "img/battlebacks2/Lv04_Ca013.xcf", "img/battlebacks2/Lv05_Ca013.xcf", "img/battlebacks2/Lv02_Ca014.xcf", "img/battlebacks2/Lv03_Ca014.xcf", "img/battlebacks2/Lv04_Ca014.xcf", "img/battlebacks2/Lv05_Ca014.xcf", "excelData/LvEnglish.csv", "excelData/LvGenso.csv"];
-        const filePromises = files.map(async(file)=>{
-            const filePath = directoryPath + "/" + file;
-            const fileResponse = await fetch(filePath);
-            if (fileResponse.ok) {
-                const data = await fileResponse.text();
-                if (file.indexOf(".xcf") !== -1) {
-                    AddData(existingData, data);
-                } else if (file.indexOf(".csv") !== -1) {
-                    const dirs = file.split("/")
-                    const filename = dirs[dirs.length - 1]
-                    const filename_noext = filename.slice(0, filename.length - ".csv".length)
-                    AddCsvData(existingExData, data, filename_noext);
+        // コース毎に必要なファイルだけを待つ。別コースの通信失敗に巻き込まれないようにする。
+        const sources = DataManager.kgoQuestionFiles = Object.create(null);
+        DataManager.saveCustomData(existingData);
+        DataManager.saveCustomExData(existingExData);
+        for (const file of files) {
+            const stem = file.split('/').pop().split('.')[0];
+            const path = directoryPath + "/" + file;
+            const slot = sources[stem] = { state: 'loading', read: read };
+            async function read() {
+                slot.state = 'loading';
+                for (let attempt = 0; attempt < 2; ++attempt) {
+                    let response;
+                    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+                    const timeout = controller && setTimeout(() => controller.abort(), 12000);
+                    try {
+                        response = await fetch(path, controller ? { signal: controller.signal } : {});
+                        if (!response.ok) throw new Error("HTTP " + response.status);
+                        const text = await response.text();
+                        const temp = {};
+                        const normal = file.endsWith('.xcf');
+                        if (normal) AddData(temp, text);
+                        else AddCsvData(temp, text, stem);
+                        if (!Object.keys(temp).length) throw new Error("empty question file");
+                        Object.assign(normal ? existingData : existingExData, temp);
+                        slot.state = 'ready';
+                        return;
+                    } catch (error) {
+                        const transient = !response || response.status >= 500 ||
+                            response.status === 408 || error.name === 'AbortError';
+                        if (attempt || !transient) {
+                            slot.state = 'error';
+                            console.error('問題ファイル読込失敗', path, error);
+                            return;
+                        }
+                    } finally {
+                        if (controller) clearTimeout(timeout);
+                    }
+                    await new Promise(resolve => setTimeout(resolve, 650));
                 }
-            } else {
-                console.error(`Failed to fetch file: ${folderUrl}`);
             }
+            read();
         }
-        );
-        Promise.all(filePromises).then(()=>{
-            DataManager.saveCustomData(existingData);
-            DataManager.saveCustomExData(existingExData);
-        }
-        ).catch((error)=>{
-            console.error(`Error while processing files: ${error}`);
-        }
-        );
-        return;
     }
+
     function CompareVersionFile() {
         $gameVariables.setValue(1261, compareVersions("0.0.0", $gameVariables.value(207)));
     }
@@ -954,41 +952,46 @@ if (command === 'Qjson_GetCaNum_Direct') {
         }
     }
 
+    // 通常の生成と復活用の予備問題で難易度・整形処理を共用する。
+    DataManager.kgoMakeMath = function(difficulty) {
+        MathQuestion();
+        var color = 2;
+        if (difficulty <= 3) {
+            color = 1;
+        }
+        const roundedLength = calculateLength($gameVariables.value(8).toString());
+        const colored_text = $gameVariables.value(8).toString().replace(/＋/g, `\\C[0]＋\\C[${color}]`).replace(/－/g, `\\C[0]－\\C[${color}]`).replace(/×/g, `\\C[0]×\\C[${color}]`).replace(/÷/g, `\\C[0]÷\\C[${color}]`).replace(/＝/g, `\\C[0]＝\\C[${color}]`).replace(/\(/g, `\\C[0](\\C[${color}]`).replace(/\)/g, `\\C[0])\\C[${color}]`);
+        const q_text = `[\\C[0]]\\C[${color}]${colored_text}`;
+        $gameVariables.setValue(8, q_text);
+        $gameVariables.setValue(9, $gameVariables.value(9).toString());
+        $gameVariables.setValue(10, "000000000000000000000");
+        $gameVariables.setValue(11, "000000000000000000000");
+        $gameVariables.setValue(13, "");
+        $gameVariables.setValue(14, 0);
+        $gameVariables.setValue(16, 0);
+        $gameVariables.setValue(18, parseInt('2'.repeat(Math.min(roundedLength,9))));
+        if($gameVariables.value(15) != 904){
+            $gameVariables.setValue(19, "　");
+            $gameVariables.setValue(20, "　");
+        }
+        if (roundedLength >= 8) {
+            $gameVariables.setValue(169, 2);
+        } else if (roundedLength >= 5) {
+            $gameVariables.setValue(169, 1);
+        } else {
+            $gameVariables.setValue(169, 0);
+        }
+        $gameVariables.setValue(992, "");
+        $gameVariables.setValue(1057, "　");
+        $gameVariables.setValue(1058, "　");
+    };
+
     async function SetQuestionIndexMath(count) {
         const difficulty = $gameVariables.value(290);
         for (let i = 0; i < count; i++) {
             processVariables(i, count, difficulty);
 
-            MathQuestion();
-            var color = 2;
-            if (difficulty <= 3) {
-                color = 1;
-            }
-            const roundedLength = calculateLength($gameVariables.value(8).toString());
-            const colored_text = $gameVariables.value(8).toString().replace(/＋/g, `\\C[0]＋\\C[${color}]`).replace(/－/g, `\\C[0]－\\C[${color}]`).replace(/×/g, `\\C[0]×\\C[${color}]`).replace(/÷/g, `\\C[0]÷\\C[${color}]`).replace(/＝/g, `\\C[0]＝\\C[${color}]`).replace(/\(/g, `\\C[0](\\C[${color}]`).replace(/\)/g, `\\C[0])\\C[${color}]`);
-            const q_text = `[\\C[0]]\\C[${color}]${colored_text}`;
-            $gameVariables.setValue(8, q_text);
-            $gameVariables.setValue(9, $gameVariables.value(9).toString());
-            $gameVariables.setValue(10, "000000000000000000000");
-            $gameVariables.setValue(11, "000000000000000000000");
-            $gameVariables.setValue(13, "");
-            $gameVariables.setValue(14, 0);
-            $gameVariables.setValue(16, 0);
-            $gameVariables.setValue(18, parseInt('2'.repeat(Math.min(roundedLength,9))));
-            if($gameVariables.value(15) != 904){
-                $gameVariables.setValue(19, "　");
-                $gameVariables.setValue(20, "　");
-            }
-            if (roundedLength >= 8) {
-                $gameVariables.setValue(169, 2);
-            } else if (roundedLength >= 5) {
-                $gameVariables.setValue(169, 1);
-            } else {
-                $gameVariables.setValue(169, 0);
-            }
-            $gameVariables.setValue(992, "");
-            $gameVariables.setValue(1057, "　");
-            $gameVariables.setValue(1058, "　");
+            DataManager.kgoMakeMath(difficulty);
 
             //console.log(`現在、変数7は${$gameVariables.value(7)}、変数380は${$gameVariables.value(380)}、変数774は${$gameVariables.value(774)}になっています。`);
             //console.log(`格納される問題は${q_text}です。この状態でコモンイベント7を実行します。`);
